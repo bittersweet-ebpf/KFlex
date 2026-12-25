@@ -1,0 +1,37 @@
+{
+  "project": "KFlex-Redis",
+  "venue": "SOSP24",
+  "paper": "kflex",
+  "updated_at": "2026-12-25T23:09:53",
+  "runs": {
+    "get": {
+      "duration": 2.0,
+      "workers": 8,
+      "conns": 4,
+      "pipeline": 1,
+      "keys": 1000,
+      "val_size": 64,
+      "key_prefix": "memtier-",
+      "proto": "tcp",
+      "systems": [
+        "vanilla"
+      ],
+      "records": [
+        {
+          "system": "vanilla",
+          "set_ratio": 0.0,
+          "rps": 141707.22,
+          "requests": 283414,
+          "gets": 283414,
+          "sets": 0,
+          "errors": 0,
+          "timeouts": 0,
+          "lat_avg_us": 225.67000000000002,
+          "lat_p50_us": 231.0,
+          "lat_p99_us": 327.0,
+          "lat_p999_us": 415.0
+        }
+      ]
+    }
+  }
+}

@@ -5,7 +5,9 @@ bench:
   duration: 10
   threads: 8
   clients: 4
-  pipeline: 4
+  pipeline: 1
   key_maximum: 1000
   data_size: 64
   port: 6379
+  exp: get
+  systems: vanilla,ebpf,aegean

@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0
+obj-m := redis_aegean.o
+
+AEGEAN_INC ?= $(src)/../../../aegean/include
+ccflags-y := -I$(AEGEAN_INC) -I$(src) -Wall -Wextra -Wno-unused-parameter

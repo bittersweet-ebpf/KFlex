@@ -1,0 +1,16 @@
+# OpenSSL 3.0 keeps kTLS off unless SSL_OP_ENABLE_KTLS is set.
+# Redis loads this file through OPENSSL_CONF / OPENSSL_INIT_LOAD_CONFIG.
+openssl_conf = openssl_init
+config_diagnostics = 1
+
+[openssl_init]
+ssl_conf = ssl_configuration
+
+[ssl_configuration]
+system_default = tls_system_default
+
+[tls_system_default]
+Options = KTLS
+MinProtocol = TLSv1.2
+MaxProtocol = TLSv1.2
+CipherString = AES128-GCM-SHA256
