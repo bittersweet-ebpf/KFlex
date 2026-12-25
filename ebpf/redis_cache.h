@@ -4,8 +4,8 @@
 
 #define REDIS_PORT              6379
 #define REDIS_MAX_KEY           64
-#define REDIS_MAX_VAL           128
-#define REDIS_MAX_CMD           256
+#define REDIS_MAX_VAL           256
+#define REDIS_MAX_CMD           512
 #define REDIS_CACHE_ENTRIES     65536
 #define REDIS_PENDING_MAX       1
 

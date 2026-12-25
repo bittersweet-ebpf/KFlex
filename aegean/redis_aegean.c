@@ -29,12 +29,12 @@
 
 #define REDIS_PORT		6379
 #define REDIS_MAX_KEY		64
-#define REDIS_MAX_VAL		128
-#define REDIS_MAX_CMD		256
+#define REDIS_MAX_VAL		256
+#define REDIS_MAX_CMD		512
 #define REDIS_CACHE_ENTRIES	65536
 #define REDIS_REPLY_MAX		(REDIS_MAX_VAL + 16)
 #define REDIS_MEM_NAME		"kflex_redis_cache"
-#define REDIS_LAYOUT_VER	1
+#define REDIS_LAYOUT_VER	2
 #define REDIS_TABLE_MAGIC	0x52444754u
 #define REDIS_PEEK_MAX		8192
 

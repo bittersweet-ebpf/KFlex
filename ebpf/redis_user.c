@@ -17,10 +17,15 @@
 #include "redis_cache.h"
 
 static volatile sig_atomic_t stop;
+static volatile sig_atomic_t dump_stats;
+static int g_stats_fd = -1;
 
 static void on_signal(int sig)
 {
-	(void)sig;
+	if (sig == SIGUSR1) {
+		dump_stats = 1;
+		return;
+	}
 	stop = 1;
 }
 
@@ -126,6 +131,7 @@ int main(int argc, char **argv)
 
 	sockhash_fd = bpf_object__find_map_fd_by_name(obj, "sockhash");
 	stats_fd = bpf_object__find_map_fd_by_name(obj, "stats_map");
+	g_stats_fd = stats_fd;
 	prog = bpf_object__find_program_by_name(obj, "redis_sockops");
 	sockops_fd = prog ? bpf_program__fd(prog) : -1;
 	prog = bpf_object__find_program_by_name(obj, "redis_verdict");
@@ -166,8 +172,13 @@ int main(int argc, char **argv)
 	printf("Redis TCP GET cache is ON (port=%d)\n", REDIS_PORT);
 	fflush(stdout);
 
-	while (!stop)
+	while (!stop) {
 		pause();
+		if (dump_stats) {
+			dump_stats = 0;
+			print_stats(g_stats_fd);
+		}
+	}
 
 	print_stats(stats_fd);
 	bpf_prog_detach2(msg_fd, sockhash_fd, BPF_SK_MSG_VERDICT);

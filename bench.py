@@ -8,6 +8,7 @@ self-elevate.
 
   python3 bench.py --exp get
   python3 bench.py --exp rw
+  python3 bench.py --exp get --val-sizes 8,16,32,64,128,256
 """
 from __future__ import print_function
 
@@ -43,10 +44,14 @@ SYS_LABELS = {
     "aegean": "Aegean Redis cache",
 }
 
-REDIS_SH = os.path.join(SCRIPT_DIR, "redis", "run.sh")
+REDIS_PLAIN_SH = os.path.join(SCRIPT_DIR, "run_redis.sh")
+REDIS_TLS_SH = os.path.join(SCRIPT_DIR, "redis", "run.sh")
 REDIS_OPENSSL_CONF = os.path.join(SCRIPT_DIR, "redis", "openssl-ktls.cnf")
+EBPF_CACHE = os.path.join(SCRIPT_DIR, "ebpf", "redis_cache")
+EBPF_OBJ = os.path.join(SCRIPT_DIR, "ebpf", "redis_kern.o")
 EBPF_KO = os.path.join(SCRIPT_DIR, "ebpf", "build", "redis_ktls.ko")
 EBPF_STATS_PATH = "/sys/kernel/debug/ebpf_redis/stats"
+EBPF_LOG = "/tmp/kflex_ebpf_redis.log"
 AEGEAN_KO = os.path.join(ROOT_DIR, "aegean", "build", "core", "aegean.ko")
 AEGEAN_NET_KO = os.path.join(ROOT_DIR, "aegean", "build", "core", "aegean_net.ko")
 AEGEAN_REDIS_KO = os.path.join(SCRIPT_DIR, "aegean", "build", "redis_aegean.ko")
@@ -108,6 +113,7 @@ def apply_bench_config(args, bench_cfg):
         "val_size": 64,
         "key_prefix": "memtier-",
         "dist": "gaussian",
+        "proto": "tcp",
     }
     aliases = {
         "threads": "workers",
@@ -122,7 +128,7 @@ def apply_bench_config(args, bench_cfg):
         normalized[aliases.get(key, key)] = value
 
     for key, fallback in defaults.items():
-        if getattr(args, key) is None:
+        if getattr(args, key, None) is None:
             setattr(args, key, normalized.get(key, fallback))
 
     experiments = [args.exp] if args.exp else parse_exp_list(normalized.get("exp"))
@@ -152,6 +158,7 @@ def save_results(project_cfg, exp, args, records):
         slim_records.append({
             "system": rec["system"],
             "set_ratio": rec["set_ratio"],
+            "val_size": rec.get("val_size", args.val_size),
             "rps": rec["rps"],
             "requests": rec["requests"],
             "gets": rec["gets"],
@@ -170,8 +177,9 @@ def save_results(project_cfg, exp, args, records):
         "pipeline": args.pipeline,
         "keys": args.keys,
         "val_size": args.val_size,
+        "val_sizes": list(getattr(args, "val_sizes", [args.val_size])),
         "key_prefix": args.key_prefix,
-        "proto": "tls",
+        "proto": args.proto,
         "systems": list(args.systems),
         "records": slim_records,
     }
@@ -245,6 +253,10 @@ def stop_pid(pid, sig=signal.SIGINT, wait_s=5.0):
 
 
 def ebpf_off(state):
+    pid = state.get("ebpf_pid")
+    if pid_alive(pid):
+        print("[server] Stopping sockmap Redis cache ...")
+        stop_pid(pid)
     if lsmod_has("redis_ktls"):
         print("[server] Unloading redis_ktls.ko ...")
         run("rmmod redis_ktls")
@@ -275,13 +287,34 @@ def cache_off(state, unload_core=False):
 
 def ebpf_on(state):
     cache_off(state)
-    if not os.path.exists(EBPF_KO):
-        raise RuntimeError("eBPF kTLS cache missing; run ./compile.sh ebpf")
-    print("[server] Loading eBPF Redis kTLS cache ...")
-    run("insmod %s port=%d" % (EBPF_KO, REDIS_PORT))
+    proto = state.get("proto") or "tcp"
+    if proto == "tls":
+        if not os.path.exists(EBPF_KO):
+            raise RuntimeError("eBPF kTLS cache missing; run ./compile.sh ebpf")
+        print("[server] Loading eBPF Redis kTLS cache ...")
+        run("insmod %s port=%d" % (EBPF_KO, REDIS_PORT))
+        state["mode"] = "ebpf"
+        save_state(state)
+        print("[server] eBPF Redis cache is ON (port=%d)" % REDIS_PORT)
+        return
+    if not os.path.exists(EBPF_CACHE) or not os.path.exists(EBPF_OBJ):
+        raise RuntimeError("eBPF sockmap cache missing; run ./compile.sh ebpf")
+    print("[server] Loading sockmap Redis cache ...")
+    logf = open(EBPF_LOG, "w")
+    proc = subprocess.Popen(
+        [EBPF_CACHE, EBPF_OBJ, "/sys/fs/cgroup"],
+        stdout=logf,
+        stderr=subprocess.STDOUT,
+        preexec_fn=os.setpgrp,
+    )
+    time.sleep(0.4)
+    if proc.poll() is not None:
+        logf.close()
+        raise RuntimeError("redis_cache failed to start; see %s" % EBPF_LOG)
+    state["ebpf_pid"] = proc.pid
     state["mode"] = "ebpf"
     save_state(state)
-    print("[server] eBPF Redis cache is ON (port=%d)" % REDIS_PORT)
+    print("[server] eBPF Redis cache is ON (port=%d, pid=%d)" % (REDIS_PORT, proc.pid))
 
 
 def aegean_on(state):
@@ -306,12 +339,19 @@ def aegean_on(state):
     print("[server] Aegean Redis cache is ON (port=%d)" % REDIS_PORT)
 
 
-def cmd_start(listen):
+def cmd_start(listen, proto="tcp"):
     state = load_state()
     cache_off(state)
-    print("[server] Starting Redis on %s:%d ..." % (listen, REDIS_PORT))
-    run([REDIS_SH, "start"])
+    proto = proto or "tcp"
+    print("[server] Starting Redis on %s:%d proto=%s ..." % (listen, REDIS_PORT, proto))
+    run([REDIS_TLS_SH, "stop"], check=False)
+    run([REDIS_PLAIN_SH, "stop"], check=False)
+    if proto == "tls":
+        run([REDIS_TLS_SH, "start"])
+    else:
+        run([REDIS_PLAIN_SH, "start"])
     state["listen"] = listen
+    state["proto"] = proto
     state["mode"] = "vanilla"
     save_state(state)
 
@@ -330,10 +370,16 @@ def cmd_mode(mode):
 
 
 def cmd_flush(listen):
+    state = load_state()
+    proto = state.get("proto") or "tcp"
     env = os.environ.copy()
-    env["OPENSSL_CONF"] = REDIS_OPENSSL_CONF
+    if proto == "tls":
+        env["OPENSSL_CONF"] = REDIS_OPENSSL_CONF
+        cmd = REDIS_CLI_TLS + ["-h", listen, "-p", str(REDIS_PORT), "FLUSHDB"]
+    else:
+        cmd = ["redis-cli", "-h", listen, "-p", str(REDIS_PORT), "FLUSHDB"]
     r = subprocess.run(
-        REDIS_CLI_TLS + ["-h", listen, "-p", str(REDIS_PORT), "FLUSHDB"],
+        cmd,
         universal_newlines=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -349,9 +395,21 @@ def cmd_stats():
     if mode == "aegean" and os.path.exists(AEGEAN_STATS_PATH):
         print(open(AEGEAN_STATS_PATH).read().rstrip())
         return
-    if mode == "ebpf" and os.path.exists(EBPF_STATS_PATH):
+    if mode == "ebpf" and (state.get("proto") or "tcp") == "tls" and os.path.exists(EBPF_STATS_PATH):
         print(open(EBPF_STATS_PATH).read().rstrip())
         return
+    if mode == "ebpf" and pid_alive(state.get("ebpf_pid")):
+        try:
+            os.kill(int(state["ebpf_pid"]), signal.SIGUSR1)
+            time.sleep(0.2)
+        except OSError:
+            pass
+        if os.path.exists(EBPF_LOG):
+            text = open(EBPF_LOG).read()
+            lines = [ln for ln in text.splitlines() if ln.startswith("STAT ")]
+            if lines:
+                print("\n".join(lines[-9:]))
+                return
     print("[server] No cache stats available.")
 
 
@@ -359,7 +417,8 @@ def cmd_stop():
     state = load_state()
     cache_off(state, unload_core=True)
     print("[server] Stopping Redis ...")
-    run([REDIS_SH, "stop"], check=False)
+    run([REDIS_TLS_SH, "stop"], check=False)
+    run([REDIS_PLAIN_SH, "stop"], check=False)
     save_state(state)
     print("[server] Stopped.")
 
@@ -474,7 +533,9 @@ def preload_keys(args):
         "--key-pattern", "P:P",
         "--hide-histogram",
         "-n", "allkeys",
-    ] + MEMTIER_TLS
+    ]
+    if args.proto == "tls":
+        extra += MEMTIER_TLS
     print("[client] Preloading %d keys (%dB values) ..." % (args.keys, args.val_size))
     run_memtier(args, extra)
 
@@ -497,7 +558,9 @@ def run_client_once(args, set_ratio):
         "--distinct-client-seed",
         "--hide-histogram",
         "--test-time", str(int(args.duration) if float(args.duration).is_integer() else args.duration),
-    ] + MEMTIER_TLS
+    ]
+    if args.proto == "tls":
+        extra += MEMTIER_TLS
     out = run_memtier(args, extra)
     for line in out.splitlines():
         print(line)
@@ -525,14 +588,29 @@ def format_markdown(records, args):
     lines.append("# KFlex Redis Benchmark Results (`%s`)" % args.exp)
     lines.append("")
     lines.append(
-        "- **Server**: `%s:%d` (`%s`, 1 core) | **Client**: `%s` (`%s`, proto=tls, workers=%d, conns=%d, pipeline=%d, duration=%.1fs)"
-        % (args.server, REDIS_PORT, SERVER_NIC, args.client, CLIENT_NIC,
+        "- **Server**: `%s:%d` (`%s`, 1 core) | **Client**: `%s` (`%s`, proto=%s, workers=%d, conns=%d, pipeline=%d, duration=%.1fs)"
+        % (args.server, REDIS_PORT, SERVER_NIC, args.client, CLIENT_NIC, args.proto,
            args.workers, args.conns, args.pipeline, args.duration)
     )
     lines.append("")
     by_key = {(round(r["set_ratio"], 4), r["system"]): r for r in records}
 
-    if args.exp == "get":
+    val_sizes = sorted({int(r.get("val_size", args.val_size)) for r in records})
+    if args.exp == "get" and len(val_sizes) > 1:
+        lines.append("## Single-Core Pure GET Value-Size Sweep")
+        lines.append("")
+        header = ["Value (B)"] + ["%s (MOPS)" % SYS_LABELS[s] for s in args.systems]
+        lines.append("| " + " | ".join(header) + " |")
+        lines.append("| " + " | ".join([":---:"] * len(header)) + " |")
+        by_size = {(int(r.get("val_size", args.val_size)), r["system"]): r for r in records}
+        for vs in val_sizes:
+            row = [str(vs)]
+            for sys_name in args.systems:
+                rec = by_size.get((vs, sys_name))
+                row.append("%.3f" % (rec["rps"] / 1e6) if rec else "-")
+            lines.append("| " + " | ".join(row) + " |")
+        lines.append("")
+    elif args.exp == "get":
         lines.append("## Single-Core Pure GET")
         lines.append("")
         lines.append("| System | Throughput (MOPS) | P50 (us) | P99 (us) |")
@@ -586,6 +664,7 @@ def parse_ctl(argv):
     p.add_argument("action", choices=["start", "mode", "flush", "stats", "stop"])
     p.add_argument("mode", nargs="?", default=None)
     p.add_argument("--listen", default=None)
+    p.add_argument("--proto", choices=["tcp", "tls"], default="tcp")
     return p.parse_args(argv)
 
 
@@ -596,7 +675,7 @@ def main():
         ctl = parse_ctl(sys.argv[2:])
         listen = ctl.listen or load_config().get("server_ip")
         if ctl.action == "start":
-            cmd_start(listen)
+            cmd_start(listen, ctl.proto)
         elif ctl.action == "mode":
             cmd_mode(ctl.mode or "off")
         elif ctl.action == "flush":
@@ -627,6 +706,10 @@ def main():
     p.add_argument("--dist", choices=["gaussian", "uniform"], default=None)
     p.add_argument("--systems", default=None,
                    help="Comma-separated systems: vanilla,ebpf,aegean")
+    p.add_argument("--proto", choices=["tcp", "tls"], default=None,
+                   help="tcp: plaintext Redis; tls: Redis with kTLS")
+    p.add_argument("--val-sizes", default=None,
+                   help="Comma-separated value sizes for a -d sweep, e.g. 8,16,32,64,128,256")
     p.add_argument("--no-stop", action="store_true")
     args = p.parse_args()
     experiments = apply_bench_config(args, project_cfg.get("bench"))
@@ -650,48 +733,59 @@ def main():
             if s not in SYSTEMS:
                 raise SystemExit("unknown system '%s' (expected %s)" % (s, ",".join(SYSTEMS)))
 
+        if args.val_sizes:
+            args.val_sizes = [int(x) for x in str(args.val_sizes).split(",") if x.strip()]
+        else:
+            args.val_sizes = [int(args.val_size)]
         plan = build_plan(args.exp, args.systems)
-        print("[bench] exp=%s proto=tls server=%s:%d nic=%s client=%s nic=%s runs=%d duration=%.1fs" % (
-            args.exp, args.server, REDIS_PORT, SERVER_NIC, args.client, CLIENT_NIC,
-            len(plan), args.duration))
+        print("[bench] exp=%s proto=%s server=%s:%d nic=%s client=%s nic=%s runs=%d duration=%.1fs val_sizes=%s" % (
+            args.exp, args.proto, args.server, REDIS_PORT, SERVER_NIC, args.client, CLIENT_NIC,
+            len(plan) * len(args.val_sizes), args.duration,
+            ",".join(str(v) for v in args.val_sizes)))
 
         records = []
         started = False
         cur_sys = None
+        run_idx = 0
+        total_runs = len(plan) * len(args.val_sizes)
         try:
-            sudo_ctl(["start", "--listen", args.server])
+            sudo_ctl(["start", "--listen", args.server, "--proto", args.proto])
             started = True
             cur_sys = "vanilla"
-            for idx, (sys_name, set_ratio) in enumerate(plan, 1):
-                if sys_name != cur_sys:
-                    sudo_ctl(["mode", sys_name])
-                    cur_sys = sys_name
-                    time.sleep(0.3)
-                sudo_ctl(["flush", "--listen", args.server])
-                preload_keys(args)
-                res = run_client_once(args, set_ratio)
-                stats = sudo_ctl(["stats"]) if sys_name in ("ebpf", "aegean") else ""
-                rec = {
-                    "system": sys_name,
-                    "set_ratio": set_ratio,
-                    "rps": res["rps"],
-                    "requests": res["requests"],
-                    "gets": res["gets"],
-                    "sets": res["sets"],
-                    "errors": res["errors"],
-                    "timeouts": res["timeouts"],
-                    "lat_avg_us": res["lat_avg_us"],
-                    "lat_p50_us": res["lat_p50_us"],
-                    "lat_p95_us": res["lat_p95_us"],
-                    "lat_p99_us": res["lat_p99_us"],
-                    "lat_p999_us": res["lat_p999_us"],
-                    "server_stats": stats,
-                }
-                records.append(rec)
-                print("[%d/%d] sys=%-7s set=%.2f -> %.3f MOPS  p50=%.1fus  p99=%.1fus" % (
-                    idx, len(plan), sys_name, set_ratio, rec["rps"] / 1e6,
-                    rec["lat_p50_us"], rec["lat_p99_us"]))
-                sys.stdout.flush()
+            for val_size in args.val_sizes:
+                args.val_size = val_size
+                for sys_name, set_ratio in plan:
+                    run_idx += 1
+                    if sys_name != cur_sys:
+                        sudo_ctl(["mode", sys_name])
+                        cur_sys = sys_name
+                        time.sleep(0.3)
+                    sudo_ctl(["flush", "--listen", args.server])
+                    preload_keys(args)
+                    res = run_client_once(args, set_ratio)
+                    stats = sudo_ctl(["stats"]) if sys_name in ("ebpf", "aegean") else ""
+                    rec = {
+                        "system": sys_name,
+                        "set_ratio": set_ratio,
+                        "val_size": val_size,
+                        "rps": res["rps"],
+                        "requests": res["requests"],
+                        "gets": res["gets"],
+                        "sets": res["sets"],
+                        "errors": res["errors"],
+                        "timeouts": res["timeouts"],
+                        "lat_avg_us": res["lat_avg_us"],
+                        "lat_p50_us": res["lat_p50_us"],
+                        "lat_p95_us": res["lat_p95_us"],
+                        "lat_p99_us": res["lat_p99_us"],
+                        "lat_p999_us": res["lat_p999_us"],
+                        "server_stats": stats,
+                    }
+                    records.append(rec)
+                    print("[%d/%d] sys=%-7s d=%-3d set=%.2f -> %.3f MOPS  p50=%.1fus  p99=%.1fus" % (
+                        run_idx, total_runs, sys_name, val_size, set_ratio, rec["rps"] / 1e6,
+                        rec["lat_p50_us"], rec["lat_p99_us"]))
+                    sys.stdout.flush()
         finally:
             if started and not args.no_stop:
                 print("\n[bench] Stopping server ...")
