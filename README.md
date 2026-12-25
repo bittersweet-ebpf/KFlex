@@ -2,7 +2,7 @@
 
 单核 Vanilla Redis 基线，以及后续的 eBPF、eBPF+kfunc 与 Aegean Redis 卸载对比。本机是 server，`memtier_benchmark` 在 client 上执行。本仓库不改 Linux 内核，也不复现论文里改过的 KFlex 6.9 内核。
 
-KFlex 论文的 Redis 路径全部走 TCP：GET、SET、ZADD。压测客户端用 Redis 协议的 `memtier_benchmark`。当前目录先把 Vanilla Redis + 远程 memtier 跑通，卸载实现随后再加。
+KFlex 论文的 Redis 路径全部走 TCP：GET、SET、ZADD。压测客户端用 Redis 协议的 `memtier_benchmark`。当前目录包含 Vanilla Redis 基线，以及内核 GET / 用户态 SET 的 eBPF cache。
 
 ## 运行方法
 
@@ -31,7 +31,7 @@ cd project/kflex
 ssh -p 36000 kwanyuzhang@21.130.209.230 \
   'memtier_benchmark -s 21.130.209.150 -p 6379 --protocol=redis \
      -t 8 -c 4 --pipeline=4 -d 64 --key-maximum=1000 \
-     --ratio=1:0 --key-pattern=G:G --distinct-client-seed \
+     --ratio=0:1 --key-pattern=G:G --distinct-client-seed \
      --hide-histogram --test-time=10'
 ```
 
@@ -49,11 +49,27 @@ memtier_benchmark -s <hostname> -p 6969 --protocol=redis -d 64 -n 10000 -t 64 --
 ./run_redis.sh stop
 ```
 
+## eBPF GET cache
+
+`ebpf/` 是 BMC 式 TCP look-aside cache：内核只处理 GET 命中，SET / miss / 其他命令回到用户态 Redis。挂载点与 KFlex 相同，走 `sockops` + `SOCKHASH` + `SK_SKB`，不改内核。
+
+```bash
+./compile.sh
+sudo ./ebpf/redis_cache ./ebpf/redis_kern.o /sys/fs/cgroup
+```
+
+`Ctrl-C` 会卸掉程序并打印 hit/miss 计数。当前实现只卸载单条完整 RESP 命令；`memtier` 请先用 `--pipeline=1`。内核命中要求 GET 请求 skb 不短于 RESP 回包，这样只需缩短 skb，不必拉长。`-d 64` 时回包 71 字节，默认 `memtier-` key 的 GET 只有三十字节左右；把 `--key-prefix` 加长到 52 字节后，请求变成 73–76 字节，就可以走内核命中。
+
 Server / client IP 与 SSH 端口来自仓库根目录 `config.yaml`。网卡固定为 server `eth1`、client `eth1`。Redis 监听 `6379`，单核运行。
 
 ## 结果
 
-测试条件会在第一次完整对比后补上。当前先保证：
+单 GET 对比条件：client `memtier_benchmark`，`-t 8 -c 4 --pipeline=1 --ratio=0:1 --key-maximum=1000 --test-time=10`，server 单核 Redis。先 SET 预热 1000 个 key，再只打 GET。
 
-1. server 上 `redis-server` 可启动并 `PING` 通
-2. client 上 `memtier_benchmark` 能对 `server_ip:6379` 打出 Redis GET/SET
+| 场景 | Vanilla ops/s | eBPF ops/s | 相对 Vanilla |
+| --- | ---: | ---: | ---: |
+| `-d 16`，默认短 key，回包可装进 GET skb | 150693 | 270263 | +79.3% |
+| `-d 64`，默认短 key，回包长于 GET skb | 149381 | 120037 | -19.6% |
+| `-d 64`，52 字节 key prefix，请求 73–76 字节、回包 71 字节 | 147007 | 302201 | +105.6% |
+
+长 key 的 `-d 64` 场景下，eBPF 统计为 `hit_count=3021017`、`miss_count=1012`。
