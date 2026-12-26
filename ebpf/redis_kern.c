@@ -259,7 +259,7 @@ static __always_inline int parse_one_cmd(const char *buf, int len, struct parse_
 	    nargs == 2) {
 		cmd->is_get = 1;
 		cmd->cmd_len = pos;
-		return pos == len ? 0 : -1;
+		return 0;
 	}
 
 	if (clen == 3 &&
@@ -284,7 +284,7 @@ static __always_inline int parse_one_cmd(const char *buf, int len, struct parse_
 			return -1;
 		cmd->is_set = 1;
 		cmd->cmd_len = pos;
-		return pos == len ? 0 : -1;
+		return 0;
 	}
 
 	return -1;
@@ -419,15 +419,51 @@ int redis_verdict(struct __sk_buff *skb)
 	st = get_stats();
 	sc = get_scratch();
 	len = skb->len;
-	if (!sc || len < 1 || len > REDIS_MAX_CMD)
+	if (st) {
+		st->verdict_calls++;
+		st->skb_len_sum += len;
+		if ((unsigned int)len > st->skb_len_max)
+			st->skb_len_max = len;
+		if (len <= 32)
+			st->len_le_32++;
+		else if (len <= 64)
+			st->len_le_64++;
+		else if (len <= 256)
+			st->len_le_256++;
+		else if (len <= 512)
+			st->len_le_512++;
+		else
+			st->len_gt_512++;
+	}
+	if (!sc || len < 1 || len > REDIS_MAX_CMD) {
+		if (st)
+			st->other++;
 		goto pass;
+	}
 	len &= (REDIS_MAX_CMD - 1);
 	if (len == 0)
 		len = REDIS_MAX_CMD;
-	if (bpf_skb_load_bytes(skb, 0, sc->buf, len) < 0)
+	if (bpf_skb_load_bytes(skb, 0, sc->buf, len) < 0) {
+		if (st)
+			st->other++;
 		goto pass;
-	if (parse_one_cmd(sc->buf, len, &sc->cmd) < 0)
+	}
+	if (parse_one_cmd(sc->buf, len, &sc->cmd) < 0) {
+		if (st) {
+			if (len < 8 || sc->buf[0] == '*')
+				st->partial++;
+			else
+				st->other++;
+		}
 		goto pass;
+	}
+	if (sc->cmd.cmd_len != len) {
+		if (st)
+			st->coalesced++;
+		goto pass;
+	}
+	if (st)
+		st->single_cmd++;
 
 	cookie = bpf_get_socket_cookie(skb);
 	hash = fnv1a(sc->cmd.key, sc->cmd.klen);

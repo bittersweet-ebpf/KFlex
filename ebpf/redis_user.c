@@ -58,6 +58,19 @@ static void print_stats(int map_fd)
 			agg.update_count += vals[i].update_count;
 			agg.invalidation_count += vals[i].invalidation_count;
 			agg.pass_count += vals[i].pass_count;
+			agg.verdict_calls += vals[i].verdict_calls;
+			agg.skb_len_sum += vals[i].skb_len_sum;
+			if (vals[i].skb_len_max > agg.skb_len_max)
+				agg.skb_len_max = vals[i].skb_len_max;
+			agg.single_cmd += vals[i].single_cmd;
+			agg.coalesced += vals[i].coalesced;
+			agg.partial += vals[i].partial;
+			agg.other += vals[i].other;
+			agg.len_le_32 += vals[i].len_le_32;
+			agg.len_le_64 += vals[i].len_le_64;
+			agg.len_le_256 += vals[i].len_le_256;
+			agg.len_le_512 += vals[i].len_le_512;
+			agg.len_gt_512 += vals[i].len_gt_512;
 		}
 	}
 	printf("STAT get_recv_count %u\n", agg.get_recv_count);
@@ -68,6 +81,18 @@ static void print_stats(int map_fd)
 	printf("STAT update_count %u\n", agg.update_count);
 	printf("STAT invalidation_count %u\n", agg.invalidation_count);
 	printf("STAT pass_count %u\n", agg.pass_count);
+	printf("STAT verdict_calls %u\n", agg.verdict_calls);
+	printf("STAT skb_len_sum %u\n", agg.skb_len_sum);
+	printf("STAT skb_len_max %u\n", agg.skb_len_max);
+	printf("STAT single_cmd %u\n", agg.single_cmd);
+	printf("STAT coalesced %u\n", agg.coalesced);
+	printf("STAT partial %u\n", agg.partial);
+	printf("STAT other %u\n", agg.other);
+	printf("STAT len_le_32 %u\n", agg.len_le_32);
+	printf("STAT len_le_64 %u\n", agg.len_le_64);
+	printf("STAT len_le_256 %u\n", agg.len_le_256);
+	printf("STAT len_le_512 %u\n", agg.len_le_512);
+	printf("STAT len_gt_512 %u\n", agg.len_gt_512);
 	fflush(stdout);
 	free(vals);
 }

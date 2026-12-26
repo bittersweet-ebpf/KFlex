@@ -43,6 +43,18 @@ struct redis_stats {
 	unsigned int update_count;
 	unsigned int invalidation_count;
 	unsigned int pass_count;
+	unsigned int verdict_calls;
+	unsigned int skb_len_sum;
+	unsigned int skb_len_max;
+	unsigned int single_cmd;
+	unsigned int coalesced;
+	unsigned int partial;
+	unsigned int other;
+	unsigned int len_le_32;
+	unsigned int len_le_64;
+	unsigned int len_le_256;
+	unsigned int len_le_512;
+	unsigned int len_gt_512;
 };
 
 #define FNV_OFFSET_BASIS_32 2166136261u
