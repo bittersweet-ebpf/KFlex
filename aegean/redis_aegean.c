@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Redis TCP look-aside cache on Aegean stream hooks.
- *
- * Works on plaintext TCP and on kernel TLS sockets: after the handshake,
- * stream on_rx sees decrypted RESP. Handshake records are PASSTHROUGH.
+ * Redis plaintext TCP look-aside cache on the KFlex stream hook + runtime.
  *
  * Single-command path, matching the current eBPF cache:
  *   GET hit  -> CONSUME_REPLY
@@ -19,13 +16,15 @@
 
 #include <linux/atomic.h>
 #include <linux/debugfs.h>
+#include <linux/err.h>
 #include <linux/module.h>
 #include <linux/percpu.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
 
-#include "aegean.h"
+#include "aegean_rt.h"
+#include "stream.h"
 
 #define REDIS_PORT		6379
 #define REDIS_MAX_KEY		64
@@ -268,7 +267,7 @@ static int format_bulk_reply(char *out, const char *val, int vlen)
 	return n;
 }
 
-static struct redis_pending *conn_pending(struct aegean_stream_ctx *sctx)
+static struct redis_pending *conn_pending(struct kflex_stream_ctx *sctx)
 {
 	struct redis_pending *p = sctx->conn_priv;
 
@@ -331,9 +330,9 @@ static void cache_store(const char *key, int klen, const char *val, int vlen)
 	spin_unlock(&g_tbl->lock);
 }
 
-static enum aegean_stream_act
-redis_rx(struct aegean_stream_ctx *sctx, const u8 *buf, size_t len,
-	 struct aegean_stream_verdict *verdict, void *priv)
+static enum kflex_stream_act
+redis_rx(struct kflex_stream_ctx *sctx, const u8 *buf, size_t len,
+	 struct kflex_stream_verdict *verdict, void *priv)
 {
 	struct redis_cmd cmd;
 	struct redis_pending *pend;
@@ -344,30 +343,30 @@ redis_rx(struct aegean_stream_ctx *sctx, const u8 *buf, size_t len,
 
 	(void)priv;
 	if (!g_tbl)
-		return AEGEAN_STREAM_PASSTHROUGH;
+		return KFLEX_STREAM_PASSTHROUGH;
 
 	rc = parse_one_cmd((const char *)buf, (int)len, &cmd);
 	if (rc == PARSE_NEED_MORE) {
 		if (len >= REDIS_PEEK_MAX)
-			return AEGEAN_STREAM_PASSTHROUGH;
+			return KFLEX_STREAM_PASSTHROUGH;
 		atomic64_inc(&g_tbl->stats.need_more_count);
-		return AEGEAN_STREAM_NEED_MORE;
+		return KFLEX_STREAM_NEED_MORE;
 	}
 	if (rc != PARSE_OK) {
 		atomic64_inc(&g_tbl->stats.pass_count);
-		return AEGEAN_STREAM_PASSTHROUGH;
+		return KFLEX_STREAM_PASSTHROUGH;
 	}
 
 	if (cmd.is_set) {
 		atomic64_inc(&g_tbl->stats.set_recv_count);
 		cache_invalidate(cmd.key, cmd.klen);
 		atomic64_inc(&g_tbl->stats.pass_count);
-		return AEGEAN_STREAM_PASSTHROUGH;
+		return KFLEX_STREAM_PASSTHROUGH;
 	}
 
 	if (!cmd.is_get) {
 		atomic64_inc(&g_tbl->stats.pass_count);
-		return AEGEAN_STREAM_PASSTHROUGH;
+		return KFLEX_STREAM_PASSTHROUGH;
 	}
 
 	atomic64_inc(&g_tbl->stats.get_recv_count);
@@ -379,7 +378,7 @@ redis_rx(struct aegean_stream_ctx *sctx, const u8 *buf, size_t len,
 		verdict->reply_buf = reply;
 		verdict->reply_len = rlen;
 		atomic64_inc(&g_tbl->stats.hit_count);
-		return AEGEAN_STREAM_CONSUME_REPLY;
+		return KFLEX_STREAM_CONSUME_REPLY;
 	}
 
 	pend = conn_pending(sctx);
@@ -390,10 +389,10 @@ redis_rx(struct aegean_stream_ctx *sctx, const u8 *buf, size_t len,
 	}
 	atomic64_inc(&g_tbl->stats.miss_count);
 	atomic64_inc(&g_tbl->stats.pass_count);
-	return AEGEAN_STREAM_PASSTHROUGH;
+	return KFLEX_STREAM_PASSTHROUGH;
 }
 
-static void redis_tx(struct aegean_stream_ctx *sctx, const u8 *buf, size_t len,
+static void redis_tx(struct kflex_stream_ctx *sctx, const u8 *buf, size_t len,
 		     void *priv)
 {
 	struct redis_pending *pend = sctx->conn_priv;
@@ -424,7 +423,7 @@ static void redis_tx(struct aegean_stream_ctx *sctx, const u8 *buf, size_t len,
 	cache_store(pend->key, pend->klen, (const char *)buf + pos, vlen);
 }
 
-static void redis_close(struct aegean_stream_ctx *sctx, void *priv)
+static void redis_close(struct kflex_stream_ctx *sctx, void *priv)
 {
 	(void)priv;
 	kfree(sctx->conn_priv);
@@ -464,9 +463,16 @@ static const struct file_operations redis_stats_fops = {
 	.release = single_release,
 };
 
+static const struct kflex_stream_ops redis_ops = {
+	.on_rx = redis_rx,
+	.on_tx = redis_tx,
+	.on_close = redis_close,
+};
+
 static int __init redis_aegean_init(void)
 {
-	struct aegean_hook_desc desc;
+	struct kflex_stream_target tgt;
+	struct aegean_desc desc;
 	int err;
 
 	g_reply = __alloc_percpu(REDIS_REPLY_MAX, 8);
@@ -485,15 +491,15 @@ static int __init redis_aegean_init(void)
 		spin_lock_init(&g_tbl->lock);
 	}
 
+	memset(&tgt, 0, sizeof(tgt));
+	tgt.port = (u16)port;
 	memset(&desc, 0, sizeof(desc));
-	desc.slot_name = "kflex_redis";
-	desc.type = AEGEAN_HOOK_SOCK_STREAM;
-	desc.stream.port = (u16)port;
-	desc.stream.on_rx = redis_rx;
-	desc.stream.on_tx = redis_tx;
-	desc.stream.on_close = redis_close;
+	desc.name = "kflex_redis";
+	desc.type = KFLEX_HOOK_SOCK_STREAM;
+	desc.target = &tgt;
+	desc.ops = &redis_ops;
 
-	g_handle = aegean_hook_register(&desc);
+	g_handle = aegean_attach(&desc);
 	if (IS_ERR(g_handle)) {
 		err = PTR_ERR(g_handle);
 		g_handle = NULL;
@@ -521,7 +527,7 @@ static void __exit redis_aegean_exit(void)
 {
 	debugfs_remove_recursive(g_dbg_dir);
 	if (g_handle)
-		aegean_hook_unregister(g_handle);
+		aegean_detach(g_handle);
 	aegean_mem_put(g_tbl);
 	aegean_mem_destroy(REDIS_MEM_NAME);
 	free_percpu(g_reply);
@@ -531,4 +537,4 @@ static void __exit redis_aegean_exit(void)
 module_init(redis_aegean_init);
 module_exit(redis_aegean_exit);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("KFlex Redis single-command GET cache on Aegean stream");
+MODULE_DESCRIPTION("KFlex Redis single-command GET cache on runtime stream hook");

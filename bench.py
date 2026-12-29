@@ -52,8 +52,8 @@ EBPF_OBJ = os.path.join(SCRIPT_DIR, "ebpf", "redis_kern.o")
 EBPF_KO = os.path.join(SCRIPT_DIR, "ebpf", "build", "redis_ktls.ko")
 EBPF_STATS_PATH = "/sys/kernel/debug/ebpf_redis/stats"
 EBPF_LOG = "/tmp/kflex_ebpf_redis.log"
-AEGEAN_KO = os.path.join(ROOT_DIR, "aegean", "build", "core", "aegean.ko")
-AEGEAN_NET_KO = os.path.join(ROOT_DIR, "aegean", "build", "core", "aegean_net.ko")
+RUNTIME_KO = os.path.join(ROOT_DIR, "runtime", "build", "core", "aegean_rt.ko")
+STREAM_HOOK_KO = os.path.join(SCRIPT_DIR, "aegean", "hook", "build", "kflex_stream_hook.ko")
 AEGEAN_REDIS_KO = os.path.join(SCRIPT_DIR, "aegean", "build", "redis_aegean.ko")
 STATE_FILE = "/tmp/kflex_bench_state.json"
 AEGEAN_STATS_PATH = "/sys/kernel/debug/aegean_redis/stats"
@@ -268,12 +268,15 @@ def aegean_off(state, unload_core=False):
     if lsmod_has("redis_aegean"):
         print("[server] Unloading redis_aegean.ko ...")
         run("rmmod redis_aegean")
-    if unload_core and lsmod_has("aegean_net"):
-        print("[server] Unloading aegean_net.ko ...")
-        run("rmmod aegean_net")
-    if unload_core and lsmod_has("aegean"):
-        print("[server] Unloading aegean.ko ...")
-        run("rmmod aegean")
+    if lsmod_has("kflex_stream_hook") and (
+            unload_core or state.get("hook_loaded_by_bench")):
+        print("[server] Unloading kflex_stream_hook.ko ...")
+        run("rmmod kflex_stream_hook")
+        state["hook_loaded_by_bench"] = False
+    if unload_core and lsmod_has("aegean_rt") and state.get("runtime_loaded_by_bench"):
+        print("[server] Unloading aegean_rt.ko ...")
+        run("rmmod aegean_rt")
+        state["runtime_loaded_by_bench"] = False
     state["aegean_enabled"] = False
     save_state(state)
 
@@ -319,18 +322,23 @@ def ebpf_on(state):
 
 def aegean_on(state):
     cache_off(state)
-    if not os.path.exists(AEGEAN_KO):
-        raise RuntimeError("aegean.ko not found: %s (run make -C ../../aegean core)" % AEGEAN_KO)
-    if not os.path.exists(AEGEAN_NET_KO):
-        raise RuntimeError("aegean_net.ko not found: %s (run make -C ../../aegean core)" % AEGEAN_NET_KO)
+    proto = state.get("proto") or "tcp"
+    if proto == "tls":
+        raise RuntimeError("Aegean Redis cache currently supports plaintext TCP only")
+    if not os.path.exists(RUNTIME_KO):
+        raise RuntimeError("aegean_rt.ko not found: %s (run make -C ../../runtime core)" % RUNTIME_KO)
+    if not os.path.exists(STREAM_HOOK_KO):
+        raise RuntimeError("kflex_stream_hook.ko not found: %s (run ./compile.sh aegean)" % STREAM_HOOK_KO)
     if not os.path.exists(AEGEAN_REDIS_KO):
         raise RuntimeError("redis_aegean.ko not found: %s (run ./compile.sh aegean)" % AEGEAN_REDIS_KO)
-    if not lsmod_has("aegean"):
-        print("[server] Loading %s ..." % AEGEAN_KO)
-        run("insmod %s" % AEGEAN_KO)
-    if not lsmod_has("aegean_net"):
-        print("[server] Loading %s ..." % AEGEAN_NET_KO)
-        run("insmod %s" % AEGEAN_NET_KO)
+    if not lsmod_has("aegean_rt"):
+        print("[server] Loading %s ..." % RUNTIME_KO)
+        run("insmod %s" % RUNTIME_KO)
+        state["runtime_loaded_by_bench"] = True
+    if not lsmod_has("kflex_stream_hook"):
+        print("[server] Loading %s ..." % STREAM_HOOK_KO)
+        run("insmod %s" % STREAM_HOOK_KO)
+        state["hook_loaded_by_bench"] = True
     print("[server] Loading %s (port=%d) ..." % (AEGEAN_REDIS_KO, REDIS_PORT))
     run("insmod %s port=%d" % (AEGEAN_REDIS_KO, REDIS_PORT))
     state["aegean_enabled"] = True

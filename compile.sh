@@ -23,7 +23,7 @@ build_ebpf() {
 build_aegean() {
   echo "[compile] Building Redis TCP GET cache in ${SCRIPT_DIR}/aegean ..."
   make -C "${SCRIPT_DIR}/aegean" all
-  echo "[compile] Built: ${SCRIPT_DIR}/aegean/build/redis_aegean.ko"
+  echo "[compile] Built: ${SCRIPT_DIR}/aegean/hook/build/kflex_stream_hook.ko and ${SCRIPT_DIR}/aegean/build/redis_aegean.ko"
 }
 
 if [[ "${target}" == "clean" ]]; then

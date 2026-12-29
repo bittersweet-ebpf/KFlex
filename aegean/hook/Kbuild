@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-2.0
+obj-m := kflex_stream_hook.o
+
+kflex_stream_hook-y := stream.o
+
+RUNTIME_INC ?= $(src)/../../../../runtime/include
+ccflags-y := -I$(RUNTIME_INC) -I$(src) -Wall -Wextra -Wno-unused-parameter
